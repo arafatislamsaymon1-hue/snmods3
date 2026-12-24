@@ -1,0 +1,107 @@
+name: Build APK
+
+# Repo r naam ba ei file er naam jai hok, kaj korbe.
+# Repo te zip file thakle (jekono naam) seta unzip kore build korbe.
+# Zip na thakle repo r moole thaka pubspec.yaml + lib/ diye build korbe.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zip unzip kore project khuje ber koro
+        run: |
+          set -e
+          ZIP=""
+          for f in *.zip; do
+            if [ -e "$f" ]; then ZIP="$f"; break; fi
+          done
+          if [ -n "$ZIP" ]; then
+            echo "Zip paoa gese: $ZIP"
+            mkdir -p "$GITHUB_WORKSPACE/_app"
+            unzip -q -o "$ZIP" -d "$GITHUB_WORKSPACE/_app"
+            P=$(find "$GITHUB_WORKSPACE/_app" -name pubspec.yaml -not -path '*/__MACOSX/*' | head -n1)
+            if [ -z "$P" ]; then echo "ERROR: zip er bhitore pubspec.yaml nai"; exit 1; fi
+            SRC=$(dirname "$P")
+          else
+            echo "Zip nai, repo r file diye build hobe"
+            SRC="$GITHUB_WORKSPACE"
+          fi
+          echo "APP_DIR=$SRC" >> "$GITHUB_ENV"
+          echo "Project folder: $SRC"
+          ls -la "$SRC" "$SRC/lib" || true
+
+      - name: File gulo thik ache kina dekho
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          test -f pubspec.yaml || (echo "ERROR: pubspec.yaml nai" && exit 1)
+          test -f lib/main.dart || (echo "ERROR: lib/main.dart nai" && exit 1)
+          test -f lib/config.dart || (echo "ERROR: lib/config.dart nai" && exit 1)
+          if grep -q "Flutter Demo Home Page" lib/main.dart; then echo "ERROR: lib/main.dart ta demo file"; exit 1; fi
+          NAME=$(grep -m1 '^name:' pubspec.yaml | sed 's/name:[[:space:]]*//' | tr -d '\r"')
+          case "$NAME" in
+            neoncraft_hub) LABEL="SN NEON CRAFT";;
+            sn_mods_admin) LABEL="SN MODS ADMIN";;
+            *) LABEL="$NAME";;
+          esac
+          echo "APP_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "APP_LABEL=$LABEL" >> "$GITHUB_ENV"
+          echo "files ok: $NAME ($LABEL)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Android project toiri
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter create --platforms=android --org com.neoncraft --project-name "$APP_NAME" .
+
+      - name: Internet permission + app naam
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+          sed -i "s|android:label=\"[^\"]*\"|android:label=\"$APP_LABEL\"|" android/app/src/main/AndroidManifest.xml
+
+      - name: Sob plugin e compileSdk 36 korano
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/force-sdk.gradle <<'GRADLE'
+          allprojects {
+            tasks.configureEach { t -> if (t.name.startsWith('lintVital')) { t.enabled = false } }
+            afterEvaluate { p ->
+              def ext = p.extensions.findByName('android')
+              if (ext != null) { ext.compileSdkVersion(36) }
+            }
+          }
+          GRADLE
+
+      - name: flutter pub get
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter pub get
+
+      - name: APK build
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter build apk --release
+
+      - name: APK ta bahire ano
+        run: cp "$APP_DIR/build/app/outputs/flutter-apk/app-release.apk" "$GITHUB_WORKSPACE/app-release.apk"
+
+      - name: APK release e rakho
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ${{ env.APP_LABEL }} build ${{ github.run_number }}
+          files: app-release.apk
